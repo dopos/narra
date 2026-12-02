@@ -812,6 +812,7 @@ func TestStage2Handler(t *testing.T) {
 			orgs:          []string{testTeam},
 		})
 		cfg := testConfig(ts.URL)
+		cfg.MyURL = "http://myapp.example.com"
 		cfg.CookieSignKey = "" // invalid hash key causes securecookie.Encode to fail
 		cfg.CookieCryptKey = ""
 		srv := New(cfg)
@@ -828,6 +829,135 @@ func TestStage2Handler(t *testing.T) {
 			t.Fatalf("expected status %d, got %d", http.StatusServiceUnavailable, w.Code)
 		}
 	})
+
+	t.Run("disallowed redirect URL returns 400 without setting cookie", func(t *testing.T) {
+		ts := newMockAuthServer(t, mockAuthServerOpts{
+			expectedToken: testAccessToken,
+			username:      "alice",
+			orgs:          []string{testTeam},
+		})
+		cfg := testConfig(ts.URL)
+		cfg.MyURL = "https://myapp.example.com"
+		srv := New(cfg)
+
+		state := uuid.NewString()
+		srv.cache.Set(state, "https://evil.example.org/phish")
+
+		req := newSilentRequest(http.MethodGet, "/login?code=valid-code&state="+state)
+		w := httptest.NewRecorder()
+
+		srv.Stage2Handler().ServeHTTP(w, req)
+
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("expected status %d, got %d", http.StatusBadRequest, w.Code)
+		}
+		if !strings.Contains(w.Body.String(), ErrInvalidRedirect.Error()) {
+			t.Fatalf("expected %q in body, got %q", ErrInvalidRedirect, w.Body.String())
+		}
+		if len(w.Header().Values("Set-Cookie")) != 0 {
+			t.Fatal("cookie must not be set on invalid redirect URL")
+		}
+	})
+}
+
+func TestValidateRedirectURL(t *testing.T) {
+	tests := []struct {
+		name         string
+		cookieDomain string
+		myURL        string
+		reqHost      string
+		rawURL       string
+		wantErr      bool
+	}{
+		{
+			name:         "subdomain allowed by CookieDomain",
+			cookieDomain: ".example.com",
+			rawURL:       "https://app.example.com/private?a=1",
+		},
+		{
+			name:         "apex domain allowed by CookieDomain",
+			cookieDomain: ".example.com",
+			rawURL:       "https://example.com/",
+		},
+		{
+			name:         "lookalike domain rejected by CookieDomain",
+			cookieDomain: ".example.com",
+			rawURL:       "https://notexample.com/",
+			wantErr:      true,
+		},
+		{
+			name:   "exact MyURL host allowed",
+			myURL:  "https://myapp.example.com",
+			rawURL: "https://myapp.example.com/protected",
+		},
+		{
+			name:    "foreign host rejected when MyURL set",
+			myURL:   "https://myapp.example.com",
+			rawURL:  "https://evil.com/protected",
+			wantErr: true,
+		},
+		{
+			name:    "request host allowed when MyURL and CookieDomain empty",
+			reqHost: "localhost:8080",
+			rawURL:  "http://localhost:8080/protected",
+		},
+		{
+			name:    "javascript scheme rejected",
+			myURL:   "https://myapp.example.com",
+			rawURL:  "javascript:alert(1)",
+			wantErr: true,
+		},
+		{
+			name:    "userinfo in URL rejected",
+			myURL:   "https://myapp.example.com",
+			rawURL:  "https://myapp.example.com@evil.com/path",
+			wantErr: true,
+		},
+		{
+			name:    "protocol-relative URL rejected",
+			myURL:   "https://myapp.example.com",
+			rawURL:  "//evil.com/path",
+			wantErr: true,
+		},
+		{
+			name:    "empty host rejected",
+			myURL:   "https://myapp.example.com",
+			rawURL:  "https:///path",
+			wantErr: true,
+		},
+		{
+			name:    "malformed URL rejected",
+			myURL:   "https://myapp.example.com",
+			rawURL:  "http://[::1",
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig("http://gitea:8080")
+			cfg.CookieDomain = tt.cookieDomain
+			cfg.MyURL = tt.myURL
+			srv := New(cfg)
+
+			req := newSilentRequest(http.MethodGet, "/login")
+			req.Host = tt.reqHost
+
+			got, err := srv.validateRedirectURL(tt.rawURL, req)
+			if tt.wantErr {
+				if !errors.Is(err, ErrInvalidRedirect) {
+					t.Fatalf("expected ErrInvalidRedirect, got %v (url=%q)", err, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tt.rawURL {
+				t.Fatalf("expected %q, got %q", tt.rawURL, got)
+			}
+		})
+	}
 }
 
 func TestFullOAuth2Flow(t *testing.T) {

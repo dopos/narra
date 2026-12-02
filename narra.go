@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -86,6 +87,8 @@ var (
 	ErrBasicTokenExpected = errors.New("basic Auth username does not match")
 	// ErrBasicAuthRequired holds 401 for docker client.
 	ErrBasicAuthRequired = errors.New("basic Auth is required")
+	// ErrInvalidRedirect holds error when redirect URL is not allowed.
+	ErrInvalidRedirect = errors.New("invalid redirect URL")
 )
 
 // Functional options
@@ -146,12 +149,17 @@ func New(cfg *Config, options ...Option) *Service {
 	return srv
 }
 
-// IsMyURLEmpty check if app URL autodetect requested.
-func (srv *Service) IsMyURLEmpty() bool {
+// myURL returns configured or autodetected app URL.
+func (srv *Service) myURL() string {
 	srv.lock.Lock()
 	defer srv.lock.Unlock()
 
-	return srv.lockableMyURL == ""
+	return srv.lockableMyURL
+}
+
+// IsMyURLEmpty check if app URL autodetect requested.
+func (srv *Service) IsMyURLEmpty() bool {
+	return srv.myURL() == ""
 }
 
 // SetMyURL changes app URL.
@@ -297,13 +305,13 @@ func (srv *Service) Stage1Handler() http.Handler {
 			return
 		}
 
-		url := fmt.Sprintf("%s://%s%s",
+		targetURL := fmt.Sprintf("%s://%s%s",
 			r.Header.Get("X-Forwarded-Proto"),
 			r.Header.Get("X-Forwarded-Host"),
 			r.Header.Get("X-Forwarded-Uri"),
 		)
-		log.Debug("Got UUID", "uuid", uuid.String(), "url", url)
-		srv.cache.Set(uuid.String(), url)
+		log.Debug("Got UUID", "uuid", uuid.String(), "url", targetURL)
+		srv.cache.Set(uuid.String(), targetURL)
 		redirect := srv.api.AuthCodeURL(uuid.String(), oauth2.AccessTypeOffline)
 
 		log.Debug("Redirect", "url", redirect)
@@ -319,22 +327,33 @@ func (srv *Service) Stage2Handler() http.Handler {
 	fn := func(w http.ResponseWriter, r *http.Request) {
 		log := slogger.FromContext(r.Context())
 
-		url, ids, err := srv.processMeta(r)
+		rawURL, ids, err := srv.processMeta(r)
 		if err != nil {
 			warn(w, log, err, "Meta processing failed", http.StatusServiceUnavailable)
 
 			return
 		}
 
-		log.Debug("Got Meta", "ids", ids)
-		// store ids in cookie
-		if encoded, err := srv.cookie.Encode(srv.Config.CookieName, &ids); err == nil {
-			http.SetCookie(w, srv.newCookie(encoded))
-			log.Debug("All OK, set cookie", "domain", srv.Config.CookieDomain, "redirect", url)
-			http.Redirect(w, r, url, http.StatusFound)
-		} else {
-			warn(w, log, err, "Cookie encode error", http.StatusServiceUnavailable)
+		redirectURL, err := srv.validateRedirectURL(rawURL, r)
+		if err != nil {
+			warn(w, log, err, "Invalid redirect URL", http.StatusBadRequest)
+
+			return
 		}
+
+		log.Debug("Got Meta", "ids", ids)
+
+		// store ids in cookie
+		encoded, err := srv.cookie.Encode(srv.Config.CookieName, &ids)
+		if err != nil {
+			warn(w, log, err, "Cookie encode error", http.StatusServiceUnavailable)
+
+			return
+		}
+
+		http.SetCookie(w, srv.newCookie(encoded))
+		log.Debug("All OK, set cookie", "domain", srv.Config.CookieDomain, "redirect", redirectURL)
+		http.Redirect(w, r, redirectURL, http.StatusFound) // #nosec G710 -- redirectURL is validated by validateRedirectURL
 	}
 
 	return http.HandlerFunc(fn)
@@ -370,6 +389,56 @@ func (srv *Service) newCookie(value string) *http.Cookie {
 	return cookie
 }
 
+// validateRedirectURL ensures the post-login redirect stays within allowed hosts.
+func (srv *Service) validateRedirectURL(rawURL string, r *http.Request) (string, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidRedirect, err)
+	}
+
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil {
+		return "", fmt.Errorf("%w: %q", ErrInvalidRedirect, rawURL)
+	}
+
+	if !srv.isAllowedRedirectHost(parsed.Hostname(), r) {
+		return "", fmt.Errorf("%w: host %q is not allowed", ErrInvalidRedirect, parsed.Hostname())
+	}
+
+	return parsed.String(), nil
+}
+
+// isAllowedRedirectHost checks whether host matches CookieDomain, MyURL, or request Host.
+func (srv *Service) isAllowedRedirectHost(host string, r *http.Request) bool {
+	host = strings.ToLower(host)
+	if host == "" {
+		return false
+	}
+
+	if srv.Config.CookieDomain != "" {
+		domain := strings.ToLower(strings.TrimPrefix(srv.Config.CookieDomain, "."))
+
+		return domain != "" && (host == domain || strings.HasSuffix(host, "."+domain))
+	}
+
+	var expected string
+
+	if myURL := srv.myURL(); myURL != "" {
+		parsed, err := url.Parse(myURL)
+		if err == nil {
+			expected = parsed.Hostname()
+		}
+	}
+
+	if expected == "" && r.Host != "" {
+		parsed, err := url.Parse("http://" + r.Host)
+		if err == nil {
+			expected = parsed.Hostname()
+		}
+	}
+
+	return expected != "" && strings.EqualFold(host, expected)
+}
+
 // SetupRoutes attaches OAuth2 URIs.
 func (srv *Service) SetupRoutes(mux *http.ServeMux, privPrefix string) {
 	mux.Handle("/auth", srv.AuthHandler())
@@ -401,8 +470,8 @@ func (srv *Service) ProtectMiddleware(next http.Handler, re *regexp.Regexp) http
 }
 
 // request processes requests to Auth service.
-func (srv *Service) request(ctx context.Context, client *http.Client, url string, data interface{}) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.Config.Host+url, http.NoBody)
+func (srv *Service) request(ctx context.Context, client *http.Client, uri string, data interface{}) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.Config.Host+uri, http.NoBody)
 	if err != nil {
 		return fmt.Errorf("request create error: %w", err)
 	}
@@ -456,15 +525,15 @@ func (srv *Service) getMeta(ctx context.Context, client *http.Client) (*[]string
 		return &tags, nil
 	}
 	// get user teams
-	url := srv.Config.Endpoint.Teams
-	if strings.Contains(url, "%s") {
+	teamsURL := srv.Config.Endpoint.Teams
+	if strings.Contains(teamsURL, "%s") {
 		// mattermost wants user id in URL
-		url = fmt.Sprintf(url, user["id"])
+		teamsURL = fmt.Sprintf(teamsURL, user["id"])
 	}
 
 	var orgs []map[string]interface{}
 
-	err = srv.request(ctx, client, url, &orgs)
+	err = srv.request(ctx, client, teamsURL, &orgs)
 	if err != nil {
 		return nil, fmt.Errorf("get team metadata: %w", err)
 	}
@@ -496,7 +565,7 @@ func (srv *Service) processMeta(r *http.Request) (string, *[]string, error) {
 		return "", nil, ErrAuthNotGranted
 	}
 
-	url, found := srv.cache.Get(state)
+	targetURL, found := srv.cache.Get(state)
 	if !found {
 		return "", nil, ErrStateUnknown
 	}
@@ -519,7 +588,7 @@ func (srv *Service) processMeta(r *http.Request) (string, *[]string, error) {
 	ids, err := srv.getMeta(ctx, client)
 	log.Debug("User meta", "tags", ids)
 
-	return url, ids, err
+	return targetURL, ids, err
 }
 
 // warn prints warning to log and http.
