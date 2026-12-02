@@ -329,16 +329,7 @@ func (srv *Service) Stage2Handler() http.Handler {
 		log.Debug("Got Meta", "ids", ids)
 		// store ids in cookie
 		if encoded, err := srv.cookie.Encode(srv.Config.CookieName, &ids); err == nil {
-			cookie := &http.Cookie{
-				Name:  srv.Config.CookieName,
-				Value: encoded,
-				Path:  "/",
-			}
-			if srv.Config.CookieDomain != "" {
-				cookie.Domain = srv.Config.CookieDomain
-			}
-
-			http.SetCookie(w, cookie)
+			http.SetCookie(w, srv.newCookie(encoded))
 			log.Debug("All OK, set cookie", "domain", srv.Config.CookieDomain, "redirect", url)
 			http.Redirect(w, r, url, http.StatusFound)
 		} else {
@@ -352,21 +343,31 @@ func (srv *Service) Stage2Handler() http.Handler {
 // LogoutHandler handles auth cookie clearing.
 func (srv *Service) LogoutHandler() http.Handler {
 	fn := func(w http.ResponseWriter, r *http.Request) {
-		cookie := &http.Cookie{
-			Name:    srv.Config.CookieName,
-			Value:   "",
-			Path:    "/",
-			Expires: time.Unix(0, 0),
-		}
-		if srv.Config.CookieDomain != "" {
-			cookie.Domain = srv.Config.CookieDomain
-		}
+		cookie := srv.newCookie("")
+		cookie.Expires = time.Unix(0, 0)
 
 		http.SetCookie(w, cookie)
 		http.Redirect(w, r, "/", http.StatusFound)
 	}
 
 	return http.HandlerFunc(fn)
+}
+
+// newCookie creates an auth cookie with secure attributes.
+func (srv *Service) newCookie(value string) *http.Cookie {
+	cookie := &http.Cookie{
+		Name:     srv.Config.CookieName,
+		Value:    value,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	}
+	if srv.Config.CookieDomain != "" {
+		cookie.Domain = srv.Config.CookieDomain
+	}
+
+	return cookie
 }
 
 // SetupRoutes attaches OAuth2 URIs.

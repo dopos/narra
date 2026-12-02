@@ -724,6 +724,9 @@ func TestStage2Handler(t *testing.T) {
 		if c.Domain != "example.com" {
 			t.Fatalf("expected cookie domain 'example.com', got %q", c.Domain)
 		}
+		if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode {
+			t.Fatalf("expected HttpOnly=true, Secure=true, SameSite=Lax; got HttpOnly=%v, Secure=%v, SameSite=%v", c.HttpOnly, c.Secure, c.SameSite)
+		}
 
 		var decoded []string
 		if err := srv.cookie.Decode(srv.Config.CookieName, c.Value, &decoded); err != nil {
@@ -927,6 +930,9 @@ func TestLogoutHandler(t *testing.T) {
 		}
 		if c.Domain != "" {
 			t.Fatalf("expected empty Domain, got %q", c.Domain)
+		}
+		if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode {
+			t.Fatalf("expected HttpOnly=true, Secure=true, SameSite=Lax; got HttpOnly=%v, Secure=%v, SameSite=%v", c.HttpOnly, c.Secure, c.SameSite)
 		}
 	})
 
