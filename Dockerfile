@@ -1,5 +1,6 @@
-ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.23.6-alpine3.21
+ARG GOLANG_IMAGE=ghcr.io/dopos/golang-alpine
+ARG GOLANG_VERSION=v1.26.11-alpine3.24.4
+
 ARG APP=narra
 
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build

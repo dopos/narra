@@ -3,7 +3,7 @@ version: '2.1'
 services:
 
   nginx-test:
-    image: nginx:1.19.4-alpine
+    image: nginx:1.30-alpine
     restart: always
     depends_on:
       - app
@@ -43,5 +43,6 @@ services:
     build:
       context: .
       args:
+        - GOLANG_IMAGE
         - GOLANG_VERSION
         - GOPROXY

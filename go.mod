@@ -1,6 +1,6 @@
 module github.com/dopos/narra
 
-go 1.23.6
+go 1.26.0
 
 require (
 	github.com/LeKovr/go-kit/config v0.5.4

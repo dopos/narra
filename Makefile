@@ -11,8 +11,11 @@ PRG_DEST      ?= $(PRG)
 # Build config
 
 GO            ?= go
-GOLANG_VERSION = 1.23.6-alpine3.21
-GOLANGCI_IMAGE ?= golangci/golangci-lint:v2.1.0
+
+GOLANG_IMAGE   = ghcr.io/dopos/golang-alpine
+GOLANG_VERSION = v1.26.11-alpine3.24.4
+
+GOLANGCI_IMAGE ?= golangci/golangci-lint:v2.15.0
 
 SOURCES        = $(shell find . -maxdepth 3 -mindepth 1 -path ./var -prune -o -name '*.go')
 APP_VERSION   ?= $(shell git describe --tags --always)
@@ -121,17 +124,31 @@ lint:
 	@which golint > /dev/null || go install golang.org/x/lint/golint@latest
 	@golint ./...
 
+UID := $(shell id -u)
+GID := $(shell id -g)
+CI_CMD ?= run --color always ./...
+
 ## Run golangci-lint
 ci-lint:
-	@docker run --rm -v .:/src -w /src $(GOLANGCI_IMAGE) golangci-lint run --color always ./...
+	@docker run --rm \
+	-v .:/src:z \
+	-w /src \
+	-v $$HOME/.cache:/tmp/go-build-cache:z \
+	-v $$HOME/go/pkg:/tmp/go-mod-cache:z \
+	-e GOCACHE=/tmp/go-build-cache/go-build \
+	-e GOLANGCI_LINT_CACHE=/tmp/go-build-cache/golangci-lint \
+	-e GOMODCACHE=/tmp/go-mod-cache/mod \
+	--user $(UID):$(GID) \
+	$(GOLANGCI_IMAGE) \
+	golangci-lint $(CI_CMD)
 
 ## Run golangci-lint with fix
-ci-lint-fix:
-	@docker run --rm -v .:/src -w /src -v $$HOME/.cache/go-build:/.cache --user $(UID):$(GID) $(GOLANGCI_IMAGE) golangci-lint run --fix ./...
+ci-lint-fix: CI_CMD := run --fix ./...
+ci-lint-fix: ci-lint
 
 ## Verify golangci-lint config
-ci-lint-verify:
-	@docker run --rm -v .:/src -w /src $(GOLANGCI_IMAGE) golangci-lint config verify
+ci-lint-verify: CI_CMD := config verify
+ci-lint-verify: ci-lint
 
 ## Run vet
 vet:

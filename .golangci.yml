@@ -1,8 +1,10 @@
 version: "2"
 
-
 linters:
   default: all
+  enable:
+    - gomodguard_v2
+    - wsl_v5
   disable:
     - lll
     - intrange
@@ -23,7 +25,8 @@ linters:
     - funlen
     - nestif
     - varnamelen
-
+    - wsl
+    - gomodguard
     - rowserrcheck # not relevant (SQL)
     - sqlclosecheck # not relevant (SQL)
   settings:
@@ -65,6 +68,10 @@ linters:
       settings:
         hugeParam:
           sizeThreshold: 100
+    wsl_v5:
+      allow-first-in-block: true
+      allow-whole-block: false
+      branch-max-lines: 2
 
 formatters:
   enable:
@@ -101,3 +108,4 @@ output:
 run:
   timeout: 5m  # Таймаут выполнения линтера
   tests: false  # Не включать файлы тестов
+
