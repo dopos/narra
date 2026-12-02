@@ -12,6 +12,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      security-events: read
     steps:
       - uses: actions/checkout@v7
       - name: Set up Go
