@@ -6,6 +6,10 @@ on:
     branches-ignore:
       - 'dependabot/**'
 
+permissions:
+  contents: read
+  security-events: write
+
 jobs:
   test:
     runs-on: ubuntu-latest
