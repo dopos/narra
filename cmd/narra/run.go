@@ -37,6 +37,10 @@ var (
 
 // Config holds all config vars.
 type Config struct {
+	config.EnableShowVersion
+	config.EnableConfigDefGen
+	config.EnableConfigDump
+
 	Listen         string        `default:":8080" description:"Addr and port which server listens at"              long:"listen"`
 	GracePeriod    time.Duration `default:"1m"    description:"Stop grace period"                                  long:"grace"`
 	Path           string        `default:""      description:"Path to static files (default: don't serve static)" long:"fs.path"`
@@ -48,10 +52,6 @@ type Config struct {
 	MaxHeaderBytes int           `description:"MaxHeaderBytes" long:"maxheader"`
 	ReadTimeout    time.Duration `default:"10s"                description:"HTTP read timeout"  long:"rto"`
 	WriteTimeout   time.Duration `default:"60s"                description:"HTTP write timeout" long:"wto"`
-
-	config.EnableShowVersion
-	config.EnableConfigDefGen
-	config.EnableConfigDump
 }
 
 // Run app and exit via given exitFunc.
@@ -59,6 +59,7 @@ func Run(version string, exitFunc func(code int)) {
 	config.SetApplicationVersion(AppName, version)
 	// Load config
 	var cfg Config
+
 	err := config.Open(&cfg)
 
 	defer func() { config.Close(err, exitFunc) }()
@@ -67,7 +68,8 @@ func Run(version string, exitFunc func(code int)) {
 		return
 	}
 
-	if err = slogger.Setup(cfg.Logger, nil); err != nil {
+	err = slogger.Setup(cfg.Logger, nil)
+	if err != nil {
 		return
 	}
 
@@ -129,7 +131,8 @@ func Run(version string, exitFunc func(code int)) {
 		return srv.Shutdown(timedCtx)
 	})
 
-	if er := g.Wait(); er != nil && !errors.Is(er, http.ErrServerClosed) {
+	er := g.Wait()
+	if er != nil && !errors.Is(er, http.ErrServerClosed) {
 		err = er
 	}
 

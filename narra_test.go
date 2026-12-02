@@ -1,6 +1,7 @@
 package narra
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -379,8 +380,11 @@ func TestAuthIsOK(t *testing.T) {
 		})
 		srv := New(testConfig(ts.URL))
 
-		req := newSilentRequest(http.MethodGet, "/protected")
-		req.SetBasicAuth("token", "wrong-token")
+		var logBuf bytes.Buffer
+		req := httptest.NewRequest(http.MethodGet, "/protected", http.NoBody)
+		req = req.WithContext(slogger.NewContext(req.Context(), slog.New(slog.NewTextHandler(&logBuf, nil))))
+		req.SetBasicAuth("token", "wrong-secret-token")
+		req.Header.Set("Cookie", "session=super-secret-cookie")
 		w := httptest.NewRecorder()
 
 		if srv.AuthIsOK(w, req, false) {
@@ -388,6 +392,14 @@ func TestAuthIsOK(t *testing.T) {
 		}
 		if w.Code != http.StatusUnauthorized {
 			t.Fatalf("expected status %d, got %d", http.StatusUnauthorized, w.Code)
+		}
+		for _, secret := range []string{"wrong-secret-token", "super-secret-cookie", req.Header.Get("Authorization")} {
+			if strings.Contains(logBuf.String(), secret) {
+				t.Fatalf("log output leaked sensitive header data %q: %s", secret, logBuf.String())
+			}
+			if strings.Contains(w.Body.String(), secret) {
+				t.Fatalf("response body leaked sensitive header data %q: %s", secret, w.Body.String())
+			}
 		}
 	})
 

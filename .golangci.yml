@@ -16,6 +16,7 @@ linters:
     - forbidigo
     - fatcontext
     - exhaustruct
+    - exhaustruct_v5
     - err113
     - cyclop
     - perfsprint

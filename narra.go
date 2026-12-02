@@ -149,14 +149,6 @@ func New(cfg *Config, options ...Option) *Service {
 	return srv
 }
 
-// myURL returns configured or autodetected app URL.
-func (srv *Service) myURL() string {
-	srv.lock.Lock()
-	defer srv.lock.Unlock()
-
-	return srv.lockableMyURL
-}
-
 // IsMyURLEmpty check if app URL autodetect requested.
 func (srv *Service) IsMyURLEmpty() bool {
 	return srv.myURL() == ""
@@ -217,7 +209,7 @@ func (srv *Service) AuthIsOK(w http.ResponseWriter, r *http.Request, replaceHead
 
 		ids, err = srv.getMeta(ctx, client)
 		if err != nil {
-			warn(w, log, fmt.Errorf("get meta by header (%v) error: %w", r.Header, err), "", http.StatusUnauthorized)
+			warn(w, log, err, "Get meta error", http.StatusUnauthorized)
 
 			return false
 		}
@@ -351,7 +343,7 @@ func (srv *Service) Stage2Handler() http.Handler {
 			return
 		}
 
-		http.SetCookie(w, srv.newCookie(encoded))
+		http.SetCookie(w, srv.newCookie(encoded, time.Time{}))
 		log.Debug("All OK, set cookie", "domain", srv.Config.CookieDomain, "redirect", redirectURL)
 		http.Redirect(w, r, redirectURL, http.StatusFound) // #nosec G710 -- redirectURL is validated by validateRedirectURL
 	}
@@ -362,22 +354,58 @@ func (srv *Service) Stage2Handler() http.Handler {
 // LogoutHandler handles auth cookie clearing.
 func (srv *Service) LogoutHandler() http.Handler {
 	fn := func(w http.ResponseWriter, r *http.Request) {
-		cookie := srv.newCookie("")
-		cookie.Expires = time.Unix(0, 0)
-
-		http.SetCookie(w, cookie)
+		http.SetCookie(w, srv.newCookie("", time.Unix(0, 0)))
 		http.Redirect(w, r, "/", http.StatusFound)
 	}
 
 	return http.HandlerFunc(fn)
 }
 
+// SetupRoutes attaches OAuth2 URIs.
+func (srv *Service) SetupRoutes(mux *http.ServeMux, privPrefix string) {
+	mux.Handle("/auth", srv.AuthHandler())
+	mux.Handle(srv.Config.CallBackURL, srv.Stage2Handler())
+	// Just clear app cookie (real logout processed in gitea)
+	mux.Handle(privPrefix+"logout", srv.LogoutHandler())
+	// we don't use handler for status 401
+	if !srv.Config.Do401 {
+		mux.Handle("/401/", srv.Stage1Handler())
+	}
+}
+
+// ProtectMiddleware requires auth for given URLs mask.
+func (srv *Service) ProtectMiddleware(next http.Handler, re *regexp.Regexp) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log := slogger.FromContext(r.Context())
+		if re.MatchString(r.URL.Path) {
+			log.Debug("URL is protected", "url", r.URL.Path)
+
+			if !srv.AuthIsOK(w, r, true) {
+				return
+			}
+
+			w.Header().Set("Last-Modified", "")
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// myURL returns configured or autodetected app URL.
+func (srv *Service) myURL() string {
+	srv.lock.Lock()
+	defer srv.lock.Unlock()
+
+	return srv.lockableMyURL
+}
+
 // newCookie creates an auth cookie with secure attributes.
-func (srv *Service) newCookie(value string) *http.Cookie {
+func (srv *Service) newCookie(value string, expires time.Time) *http.Cookie {
 	cookie := &http.Cookie{
 		Name:     srv.Config.CookieName,
 		Value:    value,
 		Path:     "/",
+		Expires:  expires,
 		HttpOnly: true,
 		Secure:   true,
 		SameSite: http.SameSiteLaxMode,
@@ -439,38 +467,8 @@ func (srv *Service) isAllowedRedirectHost(host string, r *http.Request) bool {
 	return expected != "" && strings.EqualFold(host, expected)
 }
 
-// SetupRoutes attaches OAuth2 URIs.
-func (srv *Service) SetupRoutes(mux *http.ServeMux, privPrefix string) {
-	mux.Handle("/auth", srv.AuthHandler())
-	mux.Handle(srv.Config.CallBackURL, srv.Stage2Handler())
-	// Just clear app cookie (real logout processed in gitea)
-	mux.Handle(privPrefix+"logout", srv.LogoutHandler())
-	// we don't use handler for status 401
-	if !srv.Config.Do401 {
-		mux.Handle("/401/", srv.Stage1Handler())
-	}
-}
-
-// ProtectMiddleware requires auth for given URLs mask.
-func (srv *Service) ProtectMiddleware(next http.Handler, re *regexp.Regexp) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		log := slogger.FromContext(r.Context())
-		if re.MatchString(r.URL.Path) {
-			log.Debug("URL is protected", "url", r.URL.Path)
-
-			if !srv.AuthIsOK(w, r, true) {
-				return
-			}
-
-			w.Header().Set("Last-Modified", "")
-		}
-
-		next.ServeHTTP(w, r)
-	})
-}
-
 // request processes requests to Auth service.
-func (srv *Service) request(ctx context.Context, client *http.Client, uri string, data interface{}) error {
+func (srv *Service) request(ctx context.Context, client *http.Client, uri string, data any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.Config.Host+uri, http.NoBody)
 	if err != nil {
 		return fmt.Errorf("request create error: %w", err)
@@ -506,7 +504,7 @@ func (srv *Service) request(ctx context.Context, client *http.Client, uri string
 // getMeta fetches user metadata from auth server.
 func (srv *Service) getMeta(ctx context.Context, client *http.Client) (*[]string, error) {
 	// get username
-	var user map[string]interface{}
+	var user map[string]any
 
 	err := srv.request(ctx, client, srv.Config.Endpoint.User, &user)
 	if err != nil {
@@ -531,7 +529,7 @@ func (srv *Service) getMeta(ctx context.Context, client *http.Client) (*[]string
 		teamsURL = fmt.Sprintf(teamsURL, user["id"])
 	}
 
-	var orgs []map[string]interface{}
+	var orgs []map[string]any
 
 	err = srv.request(ctx, client, teamsURL, &orgs)
 	if err != nil {
