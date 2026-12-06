@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [0.27.2] - 2026-12-06
+
+* upd: bump deps
+* upd: bump actions
+* add: tests
+* upd: go 1.26, nginx 1.30, golangci-lint 2.15
+* fix: golangci-lint points
+
 ## [0.27.1] - 2025-03-05
 
 * update build for golang 1.23.6
