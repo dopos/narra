@@ -79,6 +79,8 @@ type Service struct {
 var (
 	// ErrNoTeam holds error: User is not in required team.
 	ErrNoTeam = errors.New("user is not in required team")
+	// ErrNoUser holds error: user name is empty.
+	ErrNoUser = errors.New("user name is empty")
 	// ErrAuthNotGranted holds error: Auth not granted.
 	ErrAuthNotGranted = errors.New("auth not granted")
 	// ErrStateUnknown holds error: Unknown state.
@@ -165,110 +167,65 @@ func (srv *Service) SetMyURL(scheme, host string) {
 
 // AuthIsOK returns true if request is allowed to proceed.
 func (srv *Service) AuthIsOK(w http.ResponseWriter, r *http.Request, replaceHeaders bool) bool {
-	// Use the custom HTTP client when requesting a token.
+	_, ok := srv.authorize(w, r, replaceHeaders)
+
+	return ok
+}
+
+// userCtxKey is the context key for the name of an authorized user.
+type userCtxKey struct{}
+
+// WithUser returns a copy of ctx carrying the name of an authorized user.
+func WithUser(ctx context.Context, user string) context.Context {
+	return context.WithValue(ctx, userCtxKey{}, user)
+}
+
+// UserFromContext returns the user name placed there by WithUser.
+func UserFromContext(ctx context.Context) (string, bool) {
+	user, ok := ctx.Value(userCtxKey{}).(string)
+
+	return user, ok && user != ""
+}
+
+// VerifyToken checks an access token at the Authorization Server and returns the user name.
+// Non-token callers (gRPC) should use it instead of AuthIsOK.
+func (srv *Service) VerifyToken(ctx context.Context, token string) (*[]string, error) {
+	// Use the custom HTTP client when requesting user metadata.
+	httpClient := &http.Client{Timeout: srv.Config.ClientTimeout}
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
+	client := oauth2.NewClient(ctx, oauth2.StaticTokenSource(&oauth2.Token{
+		AccessToken: token,
+		TokenType:   "Bearer",
+	}))
+
+	ids, err := srv.getMeta(ctx, client)
+	if err != nil {
+		return nil, fmt.Errorf("get meta error: %w", err)
+	}
+
+	return ids, nil
+}
+
+// EncodeCookie encodes user data into an auth cookie value.
+func (srv *Service) EncodeCookie(ids []string) (string, error) {
+	encoded, err := srv.cookie.Encode(srv.Config.CookieName, &ids)
+	if err != nil {
+		return "", fmt.Errorf("cookie encode error: %w", err)
+	}
+
+	return encoded, nil
+}
+
+// VerifyCookie decodes an encoded auth cookie value and returns the user name.
+func (srv *Service) VerifyCookie(value string) (*[]string, error) {
 	var ids *[]string
 
-	var auth string
-
-	ctx := r.Context()
-	log := slogger.FromContext(ctx)
-
-	scheme := "http"
-	if r.TLS != nil {
-		scheme += "s"
+	err := srv.cookie.Decode(srv.Config.CookieName, value, &ids)
+	if err != nil {
+		return nil, fmt.Errorf("cookie decode error: %w", err)
 	}
 
-	if srv.IsMyURLEmpty() {
-		srv.SetMyURL(scheme, r.Host)
-	}
-
-	if u, p, ok := r.BasicAuth(); ok {
-		log.Info("Basic Auth requested", "user", u)
-
-		if u != srv.Config.BasicUser {
-			warn(w, log, ErrBasicTokenExpected, srv.Config.BasicUser, http.StatusUnauthorized)
-
-			return false
-		}
-
-		auth = p
-	} else {
-		auth = r.Header.Get(srv.Config.AuthHeader)
-	}
-
-	if auth != "" {
-		// server token
-		httpClient := &http.Client{Timeout: srv.Config.ClientTimeout}
-		ctx := context.WithValue(context.Background(), oauth2.HTTPClient, httpClient)
-		client := oauth2.NewClient(ctx, oauth2.StaticTokenSource(&oauth2.Token{
-			AccessToken: auth,
-			TokenType:   "Bearer",
-		}))
-
-		var err error
-
-		ids, err = srv.getMeta(ctx, client)
-		if err != nil {
-			warn(w, log, err, "Get meta error", http.StatusUnauthorized)
-
-			return false
-		}
-
-		log.Info("User meta", "tags", ids)
-	} else {
-		// No header => check others
-		// Basic auth
-		ua := r.Header.Get("User-Agent")
-		if strings.HasPrefix(ua, srv.Config.BasicUserAgent) {
-			log.Info("This ua requires Basic Auth", "ua", ua)
-			w.Header().Set("WWW-Authenticate", fmt.Sprintf("Basic realm=%q", srv.Config.BasicRealm))
-			http.Error(w, ErrBasicAuthRequired.Error(), http.StatusUnauthorized)
-
-			return false
-		}
-
-		// Own cookie
-		cookie, err := r.Cookie(srv.Config.CookieName)
-		errMsg := "Cookie read error"
-
-		if err == nil {
-			err = srv.cookie.Decode(srv.Config.CookieName, cookie.Value, &ids)
-			errMsg = "Cookie decode error"
-		}
-
-		if err != nil {
-			if !errors.Is(err, http.ErrNoCookie) {
-				log.Info(errMsg, "error", err.Error())
-			}
-
-			if replaceHeaders {
-				r.Header.Set("X-Forwarded-Proto", scheme)
-				r.Header.Set("X-Forwarded-Host", r.Host)
-				r.Header.Set("X-Forwarded-Uri", r.RequestURI)
-			}
-
-			if srv.Config.Do401 && r.Header.Get("Accept") != "application/json" {
-				// traefik wants redirect to provider
-				srv.Stage1Handler().ServeHTTP(w, r)
-			} else {
-				// nginx and js wants 401
-				http.Error(w, err.Error(), http.StatusUnauthorized)
-			}
-
-			return false
-		}
-	}
-
-	if srv.Config.Team == "" || slices.Contains(*ids, srv.Config.Team) {
-		log.Info("User authorized", "user", (*ids)[0])
-		r.Header.Add(srv.Config.UserHeader, (*ids)[0])
-
-		return true
-	}
-
-	warn(w, log, fmt.Errorf("user %s Team %s: %w", (*ids)[0], srv.Config.Team, ErrNoTeam), "", http.StatusForbidden)
-
-	return false
+	return ids, nil
 }
 
 // HTTP handler pattern, see
@@ -380,9 +337,13 @@ func (srv *Service) ProtectMiddleware(next http.Handler, re *regexp.Regexp) http
 		if re.MatchString(r.URL.Path) {
 			log.Debug("URL is protected", "url", r.URL.Path)
 
-			if !srv.AuthIsOK(w, r, true) {
+			user, ok := srv.authorize(w, r, true)
+			if !ok {
 				return
 			}
+
+			// Verified user travels in context: client can not forge it.
+			r = r.WithContext(WithUser(r.Context(), user))
 
 			w.Header().Set("Last-Modified", "")
 		}
@@ -587,6 +548,121 @@ func (srv *Service) processMeta(r *http.Request) (string, *[]string, error) {
 	log.Debug("User meta", "tags", ids)
 
 	return targetURL, ids, err
+}
+
+// authorize checks request credentials and returns the verified user name.
+func (srv *Service) authorize(w http.ResponseWriter, r *http.Request, replaceHeaders bool) (string, bool) {
+	// Use the custom HTTP client when requesting a token.
+	var ids *[]string
+
+	var auth string
+
+	ctx := r.Context()
+	log := slogger.FromContext(ctx)
+
+	scheme := "http"
+	if r.TLS != nil {
+		scheme += "s"
+	}
+
+	if srv.IsMyURLEmpty() {
+		srv.SetMyURL(scheme, r.Host)
+	}
+
+	if u, p, ok := r.BasicAuth(); ok {
+		log.Info("Basic Auth requested", "user", u)
+
+		if u != srv.Config.BasicUser {
+			warn(w, log, ErrBasicTokenExpected, srv.Config.BasicUser, http.StatusUnauthorized)
+
+			return "", false
+		}
+
+		auth = p
+	} else {
+		auth = r.Header.Get(srv.Config.AuthHeader)
+	}
+
+	if auth != "" {
+		var err error
+
+		ids, err = srv.VerifyToken(ctx, auth)
+		if err != nil {
+			warn(w, log, err, "Token check error", http.StatusUnauthorized)
+
+			return "", false
+		}
+
+		log.Info("User meta", "tags", ids)
+	} else {
+		// No header => check others
+		// Basic auth
+		ua := r.Header.Get("User-Agent")
+		if strings.HasPrefix(ua, srv.Config.BasicUserAgent) {
+			log.Info("This ua requires Basic Auth", "ua", ua)
+			w.Header().Set("WWW-Authenticate", fmt.Sprintf("Basic realm=%q", srv.Config.BasicRealm))
+			http.Error(w, ErrBasicAuthRequired.Error(), http.StatusUnauthorized)
+
+			return "", false
+		}
+
+		// Own cookie
+		cookie, err := r.Cookie(srv.Config.CookieName)
+		errMsg := "Cookie read error"
+
+		if err == nil {
+			err = srv.cookie.Decode(srv.Config.CookieName, cookie.Value, &ids)
+			errMsg = "Cookie decode error"
+		}
+
+		if err != nil {
+			if !errors.Is(err, http.ErrNoCookie) {
+				log.Info(errMsg, "error", err.Error())
+			}
+
+			if replaceHeaders {
+				r.Header.Set("X-Forwarded-Proto", scheme)
+				r.Header.Set("X-Forwarded-Host", r.Host)
+				r.Header.Set("X-Forwarded-Uri", r.RequestURI)
+			}
+
+			if srv.Config.Do401 && r.Header.Get("Accept") != "application/json" {
+				// traefik wants redirect to provider
+				srv.Stage1Handler().ServeHTTP(w, r)
+			} else {
+				// nginx and js wants 401
+				http.Error(w, err.Error(), http.StatusUnauthorized)
+			}
+
+			return "", false
+		}
+	}
+
+	user, err := srv.CheckTeam(ids)
+	if err != nil {
+		warn(w, log, err, "", http.StatusForbidden)
+
+		return "", false
+	}
+
+	log.Info("User authorized", "user", user)
+	r.Header.Set(srv.Config.UserHeader, user)
+
+	return user, true
+}
+
+// CheckTeam returns the user name if the user belongs to the configured team.
+// Empty Team disables the check.
+func (srv *Service) CheckTeam(ids *[]string) (string, error) {
+	if ids == nil || len(*ids) == 0 || (*ids)[0] == "" {
+		return "", ErrNoUser
+	}
+
+	if srv.Config.Team == "" || slices.Contains(*ids, srv.Config.Team) {
+		return (*ids)[0], nil
+	}
+
+	return "", fmt.Errorf("user %s Team %s: %w", (*ids)[0], srv.Config.Team, ErrNoTeam)
 }
 
 // warn prints warning to log and http.

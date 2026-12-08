@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/LeKovr/go-kit/config"
 	"github.com/LeKovr/go-kit/slogger"
 	"github.com/google/uuid"
 	"gopkg.in/gorilla/securecookie.v1"
@@ -34,31 +35,20 @@ const (
 )
 
 func testConfig(host string) *Config {
-	return &Config{
-		CallBackURL:    "/login",
+	// Значения по умолчанию берутся из тегов, как при config.Open.
+	cfg, err := config.Defaults(Config{
 		Host:           host,
 		Team:           testTeam,
 		ClientID:       testClientID,
 		ClientKey:      testClientKey,
-		CacheExpire:    5 * time.Minute,
-		CacheCleanup:   10 * time.Minute,
-		ClientTimeout:  5 * time.Second,
-		AuthHeader:     "X-narra-token",
-		CookieName:     "narra_token",
 		CookieSignKey:  testCookieSignKey,
 		CookieCryptKey: testCookieCryptKey,
-		UserHeader:     "X-Username",
-		BasicRealm:     "narra",
-		BasicUser:      "token",
-		BasicUserAgent: "docker/",
-		Endpoint: EndpointConfig{
-			Auth:     "/login/oauth/authorize",
-			Token:    "/login/oauth/access_token",
-			User:     "/api/v1/user",
-			Teams:    "/api/v1/user/orgs",
-			TeamName: "username",
-		},
+	})
+	if err != nil {
+		panic("config defaults: " + err.Error())
 	}
+
+	return &cfg
 }
 
 func newSilentRequest(method, target string) *http.Request {
@@ -418,8 +408,30 @@ func TestAuthIsOK(t *testing.T) {
 		if !srv.AuthIsOK(w, req, false) {
 			t.Fatalf("expected AuthIsOK to return true, status=%d body=%q", w.Code, w.Body.String())
 		}
-		if got := req.Header.Get("X-Username"); got != "headeruser" {
-			t.Fatalf("expected X-Username 'headeruser', got %q", got)
+		if got := req.Header["X-Username"]; len(got) != 1 || got[0] != "headeruser" {
+			t.Fatalf("expected single X-Username 'headeruser', got %q", got)
+		}
+	})
+
+	t.Run("client supplied UserHeader is replaced", func(t *testing.T) {
+		ts := newMockAuthServer(t, mockAuthServerOpts{
+			expectedToken: testAccessToken,
+			username:      "headeruser",
+			orgs:          []string{testTeam},
+		})
+		srv := New(testConfig(ts.URL))
+
+		req := newSilentRequest(http.MethodGet, "/protected")
+		req.Header.Set("X-narra-token", testAccessToken)
+		req.Header.Add("X-Username", "attacker")
+		req.Header.Add("X-Username", "attacker2")
+		w := httptest.NewRecorder()
+
+		if !srv.AuthIsOK(w, req, false) {
+			t.Fatalf("expected AuthIsOK to return true, status=%d body=%q", w.Code, w.Body.String())
+		}
+		if got := req.Header["X-Username"]; len(got) != 1 || got[0] != "headeruser" {
+			t.Fatalf("expected client X-Username values to be replaced with 'headeruser', got %q", got)
 		}
 	})
 
@@ -632,6 +644,90 @@ func TestAuthIsOK(t *testing.T) {
 		}
 		if got := req.Header.Get("X-Username"); got != "anyuser" {
 			t.Fatalf("expected X-Username 'anyuser', got %q", got)
+		}
+	})
+}
+
+func TestVerify(t *testing.T) {
+	t.Run("VerifyToken valid", func(t *testing.T) {
+		ts := newMockAuthServer(t, mockAuthServerOpts{
+			expectedToken: testAccessToken,
+			username:      "verifyuser",
+			orgs:          []string{testTeam},
+		})
+		srv := New(testConfig(ts.URL))
+
+		ids, err := srv.VerifyToken(newSilentRequest(http.MethodGet, "/").Context(), testAccessToken)
+		if err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if !slices.Contains(*ids, "verifyuser") || !slices.Contains(*ids, testTeam) {
+			t.Fatalf("expected ids to contain user and team, got %q", *ids)
+		}
+	})
+
+	t.Run("VerifyToken invalid", func(t *testing.T) {
+		ts := newMockAuthServer(t, mockAuthServerOpts{
+			expectedToken: testAccessToken,
+			orgs:          []string{testTeam},
+		})
+		srv := New(testConfig(ts.URL))
+
+		if _, err := srv.VerifyToken(newSilentRequest(http.MethodGet, "/").Context(), "wrong"); err == nil {
+			t.Fatal("expected error for invalid token")
+		}
+	})
+
+	t.Run("VerifyToken canceled context", func(t *testing.T) {
+		ts := newMockAuthServer(t, mockAuthServerOpts{
+			expectedToken: testAccessToken,
+			orgs:          []string{testTeam},
+		})
+		srv := New(testConfig(ts.URL))
+
+		ctx, cancel := context.WithCancel(newSilentRequest(http.MethodGet, "/").Context())
+		cancel()
+
+		if _, err := srv.VerifyToken(ctx, testAccessToken); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("CheckTeam", func(t *testing.T) {
+		srv := New(testConfig("http://gitea:8080"))
+
+		if user, err := srv.CheckTeam(&[]string{"bob", testTeam}); err != nil || user != "bob" {
+			t.Fatalf("expected 'bob' for team member, got %q, %v", user, err)
+		}
+		if _, err := srv.CheckTeam(&[]string{"bob", "other"}); !errors.Is(err, ErrNoTeam) {
+			t.Fatalf("expected ErrNoTeam for non-member, got %v", err)
+		}
+		if _, err := srv.CheckTeam(&[]string{}); !errors.Is(err, ErrNoUser) {
+			t.Fatalf("expected ErrNoUser for empty ids, got %v", err)
+		}
+	})
+
+	t.Run("VerifyCookie valid", func(t *testing.T) {
+		srv := New(testConfig("http://gitea:8080"))
+
+		encoded, err := srv.cookie.Encode(srv.Config.CookieName, &[]string{"cookieuser", testTeam})
+		if err != nil {
+			t.Fatalf("encode cookie: %v", err)
+		}
+		ids, err := srv.VerifyCookie(encoded)
+		if err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if len(*ids) != 2 || (*ids)[0] != "cookieuser" {
+			t.Fatalf("expected [cookieuser dcape], got %q", *ids)
+		}
+	})
+
+	t.Run("VerifyCookie invalid", func(t *testing.T) {
+		srv := New(testConfig("http://gitea:8080"))
+
+		if _, err := srv.VerifyCookie("not-a-valid-cookie"); err == nil {
+			t.Fatal("expected error for invalid cookie")
 		}
 	})
 }
@@ -1220,6 +1316,43 @@ func TestProtectMiddleware(t *testing.T) {
 		}
 		if w.Code != http.StatusUnauthorized {
 			t.Fatalf("expected status %d, got %d", http.StatusUnauthorized, w.Code)
+		}
+	})
+
+	var gotUser, gotHeaderUser string
+	var userOK bool
+
+	authMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUser, userOK = UserFromContext(r.Context())
+		gotHeaderUser = r.Header.Get("X-Username")
+		w.WriteHeader(http.StatusOK)
+	})
+
+	t.Run("verified user is available in context", func(t *testing.T) {
+		req := newSilentRequest(http.MethodGet, "/protected/page")
+		req.Header.Set("X-Username", "attacker")
+		req.SetBasicAuth("token", testAccessToken)
+		w := httptest.NewRecorder()
+
+		srv.ProtectMiddleware(authMux, regexp.MustCompile(`^/protected/`)).ServeHTTP(w, req)
+
+		if !userOK || gotUser != "testuser" {
+			t.Fatalf("expected context user 'testuser', got %q (%v)", gotUser, userOK)
+		}
+		if gotHeaderUser != "testuser" {
+			t.Fatalf("expected header user 'testuser', got %q", gotHeaderUser)
+		}
+	})
+
+	t.Run("unprotected URL has no user in context", func(t *testing.T) {
+		req := newSilentRequest(http.MethodGet, "/public/page")
+		req.Header.Set("X-Username", "attacker")
+		w := httptest.NewRecorder()
+
+		srv.ProtectMiddleware(authMux, regexp.MustCompile(`^/protected/`)).ServeHTTP(w, req)
+
+		if userOK {
+			t.Fatalf("expected no user in context, got %q", gotUser)
 		}
 	})
 

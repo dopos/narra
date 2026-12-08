@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [0.28.0] - 2026-12-08
+
+* fix: client-supplied user header is replaced, not appended (`X-Username` spoofing)
+* add: verified user name in request context (`WithUser`, `UserFromContext`) for in-process gateway
+* add: `VerifyToken`, `VerifyCookie`, `EncodeCookie`, `CheckTeam` to check credentials without an HTTP request (for gRPC)
+
 ## [0.27.2] - 2026-12-06
 
 * upd: bump deps
