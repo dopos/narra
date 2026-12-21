@@ -3,7 +3,7 @@ module github.com/dopos/narra
 go 1.26.0
 
 require (
-	github.com/LeKovr/go-kit/config v0.6.4
+	github.com/LeKovr/go-kit/config v0.8.0
 	github.com/LeKovr/go-kit/slogger v0.17.1
 	github.com/LeKovr/go-kit/ver v0.10.3
 	github.com/google/uuid v1.6.0

@@ -1,5 +1,5 @@
-github.com/LeKovr/go-kit/config v0.6.4 h1:TQk9QH5JVJAzPTR0K1yaX8eyUpLlqeA3K/7QFpbxYNs=
-github.com/LeKovr/go-kit/config v0.6.4/go.mod h1:EZ/Z2EdlamKkbogNjvBZXla5iRR7eDEB4jIvssu4Bt0=
+github.com/LeKovr/go-kit/config v0.8.0 h1:N0w6K18a4hy6yHVg8yEviQbif/qgqHWmV1LiQw2aPxg=
+github.com/LeKovr/go-kit/config v0.8.0/go.mod h1:EZ/Z2EdlamKkbogNjvBZXla5iRR7eDEB4jIvssu4Bt0=
 github.com/LeKovr/go-kit/slogger v0.17.1 h1:bOQ6bb+tGcVRkeRs+GYqmlsiIy51XhqDE8lTsPVBMfY=
 github.com/LeKovr/go-kit/slogger v0.17.1/go.mod h1:3MBn4qV/JQoqR1jjM/L/4ZE12Zl/3jELhprUGH9Znu4=
 github.com/LeKovr/go-kit/ver v0.10.3 h1:gRtclEmpuW6SagmYSu6J4hAHW9Gmg+9ri2jmS7CMOKE=
